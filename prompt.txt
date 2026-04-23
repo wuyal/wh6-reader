@@ -1,0 +1,168 @@
+Build a complete WH6 futures trading data reader project that reads position and trade data directly from WH6 process memory using ReadProcessMemory API, then writes to a SQLite database.
+
+## Context
+- WH6 is a Chinese futures trading software (Wenhua Wh6 / mytrader_wh.exe)
+- WH6 stores position and trade data in process memory as plaintext GBK-encoded strings
+- Data can be extracted by scanning process memory with Windows ReadProcessMemory API
+- Goal: a Python CLI tool that (1) finds WH6 process, (2) reads its memory, (3) extracts positions/trades/equity, (4) writes to SQLite
+
+## What to build
+
+### 1. Core modules (wh6_reader/)
+- models.py: dataclasses for Position, Trade, Order, Equity, Account
+- memory_scanner.py: Windows API wrappers via ctypes, memory region enumeration, GBK/UTF-16LE string extraction, pattern matching
+- data_parser.py: parse raw memory data into structured records
+- db.py: SQLite writer with schema init and upsert logic
+
+### 2. CLI entry point
+- cli.py: click CLI with subcommands: scan, export-db, watch
+  - scan: print positions + trades + equity to console (formatted with rich)
+  - export-db: write current snapshot to SQLite
+  - watch: poll every N seconds (default 5s), continuous output
+
+### 3. Database schema (schema.sql)
+```sql
+CREATE TABLE IF NOT EXISTS account_snapshot (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    account_type TEXT,
+    equity REAL,
+    available_fund REAL,
+    frozen_fund REAL,
+    commission REAL,
+    margin REAL,
+    close_pnl REAL,
+    float_pnl REAL,
+    risk_ratio REAL
+);
+
+CREATE TABLE IF NOT EXISTS position (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    contract_code TEXT NOT NULL,
+    contract_name TEXT,
+    direction TEXT NOT NULL,
+    volume INTEGER NOT NULL,
+    open_price REAL,
+    avg_price REAL,
+    last_price REAL,
+    float_pnl REAL,
+    margin REAL,
+    commission REAL,
+    attribute TEXT,
+    UNIQUE(timestamp, account_id, contract_code, direction)
+);
+
+CREATE TABLE IF NOT EXISTS trade_record (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    order_no TEXT NOT NULL,
+    contract_code TEXT NOT NULL,
+    trade_price REAL NOT NULL,
+    trade_volume INTEGER NOT NULL,
+    direction TEXT NOT NULL,
+    offset_flag TEXT NOT NULL,
+    commission REAL,
+    order_time TEXT,
+    trade_time TEXT
+);
+
+CREATE TABLE IF NOT EXISTS order_record (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    order_no TEXT NOT NULL,
+    contract_code TEXT NOT NULL,
+    order_price REAL,
+    order_volume INTEGER,
+    filled_volume INTEGER,
+    direction TEXT,
+    offset_flag TEXT,
+    order_status TEXT,
+    fail_reason TEXT,
+    order_time TEXT,
+    update_time TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_position_ts ON position(timestamp);
+CREATE INDEX IF NOT EXISTS idx_trade_ts ON trade_record(timestamp);
+CREATE INDEX IF NOT EXISTS idx_order_ts ON order_record(timestamp);
+```
+
+### 4. Dependencies (requirements.txt)
+click, rich (Python 3.8+)
+
+### 5. Memory scanning patterns (GBK encoded)
+- Equity: "文华模拟 - 134*****031  权益：" + numbers
+- Available fund: "可用资金："
+- Positions: "持仓:" + contract code (format: "持仓:al2606,多  ,5,投机")
+- Trades: "成交(" and "部分成交(" (format: "部分成交(al2606,25180,买,开,1,委托号:2LS2228)")
+- Orders: "委托发出(" "委托失败(" "委托成功(" "委托号:"
+- Account ID: "13429695031" and "134*****031"
+- Contract codes: "al2606", "al2605", etc.
+
+### 6. Data parsing rules
+- Equity string: "文华模拟 - 134*****031  权益：998,610，可用资金：923,070，资金使用率：7.56%"
+  -> equity=998610.0, available=923070.0, risk=7.56%
+- Trade: "部分成交(al2606,25180,买,开,1,委托号:2LS2228)"
+  -> contract=al2606, price=25180.0, direction=buy, offset=open, volume=1, order_no=2LS2228
+- Order: "委托发出(al2606,25180,5,买,开)"
+  -> contract=al2606, price=25180.0, volume=5, direction=buy, offset=open
+- Order fail: "委托失败(al2606,原因:可用资金不足...)"
+  -> contract=al2606, status=failed, fail_reason=可用资金不足
+- Position: "持仓:al2606,多  ,5,投机"
+  -> contract=al2606, direction=long, volume=5, attribute=投机
+
+### 7. Direction mapping
+- 多/买/买开 -> long/buy
+- 空/卖/卖开 -> short/sell
+- 开 -> open
+- 平/卖平/买平 -> close
+
+### 8. Process detection
+- Find by name: "mytrader_wh.exe" or any process containing "wh6" via tasklist
+- Error if not found: "WH6 未运行，请先启动文华Wh6并登录"
+
+### 9. Output format (rich console)
+```
+=== WH6 持仓与交易数据 (2026-04-21 08:57:32) ===
+
+[cyan]账户资金[/cyan]
+  客户权益:  998,610.00
+  可用资金:  923,070.00
+  资金使用率:  7.56%
+  手续费:  15.00
+
+[cyan]当前持仓[/cyan]
+  al2606  多头  5手  @ 25180
+
+[cyan]交易记录[/cyan]
+  10:44:43  委托    al2606  25180  买开  5手  -> 2LS2228
+  10:44:43  部分成交  al2606  25180  买开  1手
+  10:44:44  部分成交  al2606  25180  买开  1手
+  10:44:45  部分成交  al2606  25180  买开  1手
+  10:44:47  部分成交  al2606  25180  买开  1手
+  10:44:48  全部成交  al2606  25180  买开  1手
+```
+
+### 10. Project structure
+```
+wh6-reader/
+├── wh6_reader/
+│   ├── __init__.py
+│   ├── __main__.py
+│   ├── models.py
+│   ├── memory_scanner.py
+│   ├── data_parser.py
+│   ├── db.py
+│   └── cli.py
+├── schema.sql
+├── requirements.txt
+├── README.md
+└── main.py
+```
+
+Write clean production-ready code with type hints. Include proper error handling. The project should run immediately after: pip install -r requirements.txt && python main.py scan
