@@ -10,6 +10,9 @@ from .db import Database
 from .models import WHScanResult
 
 
+from .pusher import Pusher, configure, from_config, disable
+
+
 def _do_scan() -> WHScanResult:
     """Find WH6 process and perform memory scan. Retries on stale PID."""
     pid = find_wh6_pid()
@@ -271,3 +274,89 @@ def cmd_watch(db: str, interval: int, pid: int | None):
     except KeyboardInterrupt:
         database.close()
         click.secho(f"\n已停止，共扫描 {count} 次", fg="cyan")
+
+
+@cli.command("push")
+@click.option("--url", required=True, help="REST 推送目标 URL，例如 http://localhost:8080/api/wh6")
+@click.option("--interval", default=5, help="扫描推送间隔（秒）")
+def cmd_push(url: str, interval: int):
+    """配置推送地址并启动持续推送模式。"""
+    pusher = configure(url, interval)
+    pid = find_wh6_pid()
+    if not pid:
+        click.secho("WH6 未运行，请先启动文华Wh6并登录", fg="red", err=True)
+        sys.exit(1)
+
+    click.secho(f"推送目标: {url}", fg="cyan")
+    click.secho(f"扫描间隔: {interval} 秒\n", fg="dim")
+
+    count = 0
+    try:
+        while True:
+            try:
+                scan_results = quick_scan(pid)
+                result = parse_scan_results(scan_results)
+                ok = pusher.push(result)
+                ts = datetime.now().strftime("%H:%M:%S")
+                acc = result.account
+                if ok:
+                    pos_info = f"持仓{len(result.positions)}条" if result.positions else "无持仓"
+                    click.secho(
+                        f"[{ts}] ✓ 权益:{acc.equity:>12,.0f}  "
+                        f"可用:{acc.available_fund:>12,.0f}  "
+                        f"{pos_info}  累计:{count + 1}"
+                    )
+                    count += 1
+                else:
+                    click.secho(f"[{ts}] ✗ 推送失败: {pusher.status()['last_error']}", fg="red")
+            except RuntimeError as e:
+                click.secho(f"[{datetime.now().strftime('%H:%M:%S')}] 扫描失败: {e}", fg="red")
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        click.secho(f"\n已停止，共推送 {count} 次", fg="cyan")
+
+
+@cli.command("push-once")
+@click.option("--url", required=True, help="REST 推送目标 URL")
+def cmd_push_once(url: str):
+    """立即扫描并推送一次，不持续监控。"""
+    pusher = Pusher(url)
+    pid = find_wh6_pid()
+    if not pid:
+        click.secho("WH6 未运行，请先启动文华Wh6并登录", fg="red", err=True)
+        sys.exit(1)
+
+    try:
+        scan_results = quick_scan(pid)
+        result = parse_scan_results(scan_results)
+        _print_result(result)
+        click.secho("")
+        ok = pusher.push(result)
+        if ok:
+            click.secho(f"[green]✓ 推送成功 到 {url}[/green]")
+        else:
+            click.secho(f"[red]✗ 推送失败: {pusher.status()['last_error']}[/red]")
+    except RuntimeError as e:
+        click.secho(f"扫描失败: {e}", fg="red", err=True)
+        sys.exit(1)
+
+
+@cli.command("push-status")
+def cmd_push_status():
+    """查看当前推送配置和状态。"""
+    pusher = from_config()
+    if pusher is None:
+        click.secho("未配置推送目标，请先运行: wh6-reader push --url <url>", fg="yellow")
+        return
+    st = pusher.status()
+    click.secho(f"推送目标: {st['url']}", fg="cyan")
+    click.secho(f"累计推送: {st['push_count']} 次")
+    click.secho(f"上次推送: {st['last_push'] or '无'}")
+    click.secho(f"上次错误: {st['last_error'] or '无'}")
+
+
+@cli.command("push-disable")
+def cmd_push_disable():
+    """停止推送（清除配置）。"""
+    disable()
+    click.secho("[green]推送已禁用[/green]")
